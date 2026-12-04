@@ -163,6 +163,28 @@ pass the last `id` back as `$after` to resume. `break` to stop.
 
 The default consistency for statements created afterwards.
 
+### `setSearchWait(bool $on): void`
+
+Sends `SET SEARCH WAIT ON` (`$on` true) or `SET SEARCH WAIT DEFAULT` (`$on`
+false). With it on, the connection's `INSERT`, `UPDATE` and `DELETE`
+outside a transaction answer only once their rows are searchable through
+the full-text search indexes on the members holding them, up to the
+statement timeout; a write to a table with no search index does not wait.
+A write whose wait fell short throws `cluster error: search wait not met:
+the write is applied, but N of M members holding "t" confirmed it
+searchable within the statement timeout (K needed)`: the write is applied,
+so only an idempotent statement is safe to run again. It has no effect
+inside a transaction: neither the transaction's writes nor its `COMMIT`
+wait. The helper and a `SET SEARCH WAIT …` statement sent through
+`exec()`, `query()`, `execute()` or `stream()` are one setting: it is
+noted when the server accepts it and given back to a re-dialled connection
+([Reconnect](#reconnect)), and a pool takes it off before the next
+borrower. Throws the server's error when the server refuses it, and then
+nothing is noted. Turn it on only once every member of the cluster runs a
+skaidb release that knows `SET SEARCH WAIT`: a member of an earlier
+release refuses it on a re-dialled connection, and with it every statement
+after it on that connection.
+
 ### `isUsable(): bool`
 
 False once closed, once a transport error broke the connection (the next
@@ -252,15 +274,17 @@ in the database the lost one was in. If that `USE` fails, the statement
 that caused the re-dial throws its error and is not sent; it never runs in
 another database, and the next statement tries again.
 
-The session's consistency override and its scan budget are kept the same
-way. The driver reads a statement that is exactly one `SET CONSISTENCY …`
-or one `SET SCAN BUDGET …` (those first words, in any case; `--` comments
-and a trailing `;` aside) and, once the server has accepted it, keeps its
-text: one note per kind, the last accepted one wins, and a statement whose
-next word is `DEFAULT` clears the note. It reads no further — which levels
-and limits exist is the server's to say. Every dial sends the noted `SET
-CONSISTENCY …`, then the noted `SET SCAN BUDGET …`, after the `USE` and
-before the statement. A setting refused on the new connection fails the
+The session's consistency override, its scan budget and its search wait
+are kept the same way. The driver reads a statement that is exactly one
+`SET CONSISTENCY …`, one `SET SCAN BUDGET …` or one `SET SEARCH WAIT …`
+(those first words, in any case; `--` comments and a trailing `;` aside)
+and, once the server has accepted it, keeps its text: one note per kind,
+the last accepted one wins, and a statement whose next word is `DEFAULT`
+clears the note — for `SET SEARCH WAIT`, any word but `ON` (`OFF` turns
+it off as `DEFAULT` does). It reads no further — which levels and limits
+exist is the server's to say. Every dial sends the noted `SET CONSISTENCY
+…`, then the noted `SET SCAN BUDGET …`, then the noted `SET SEARCH WAIT
+ON`, after the `USE` and before the statement. A setting refused on the new connection fails the
 statement with that error, unsent, as a database that cannot be entered
 does. (A server before 0.349 refuses a `SET CONSISTENCY` sent through
 `stream()`, and what is refused is not noted; send it with `exec()`.)
@@ -271,8 +295,8 @@ itself a `USE` the driver can read, the new connection is not taken into
 the old database first — the settings are put back, then the `USE` is sent
 and its answer decides the session database. A database that was dropped
 therefore fails every statement (`database "app" does not exist`) but not
-the `USE` that leaves it. The same holds for a `SET CONSISTENCY …` or a
-`SET SCAN BUDGET …` and the setting of its kind. If such a statement is
+the `USE` that leaves it. The same holds for a `SET CONSISTENCY …`, a
+`SET SCAN BUDGET …` or a `SET SEARCH WAIT …` and the setting of its kind. If such a statement is
 then refused, the connection is not where the driver's notes say, so it is
 closed and the next statement dials again, with everything put back.
 
@@ -403,7 +427,7 @@ or `$ejectErrors < 1` throws `SkaidbException`.
   back into the pool's own state where the borrower changed it: `ROLLBACK`
   for a transaction left open, `USE` of the pool's `database` (`USE
   default` when the pool was given none), `SET SCAN BUDGET DEFAULT`, `SET
-  CONSISTENCY DEFAULT` — only the ones needed, none for a borrower that
+  SEARCH WAIT DEFAULT`, `SET CONSISTENCY DEFAULT` — only the ones needed, none for a borrower that
   changed nothing. Closes it instead if it is broken, mid-stream, its
   member is ejected, not `ready` or gone, the pool already holds `$maxsize`
   idle connections, or one of those statements fails. Releasing a

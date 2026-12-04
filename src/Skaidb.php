@@ -296,18 +296,22 @@ class Connection
     private ?string $database = null;
 
     /**
-     * The session's consistency override and its scan budget, as far as the
-     * driver can know: the text of the last SET CONSISTENCY … and the last
-     * SET SCAN BUDGET … the server accepted (see sessionStatement), null
-     * when there was none or the last one said DEFAULT. Session state like
-     * the database, and restored like it: every dial sends them again,
-     * after the USE and before anything else — a re-dialled connection
-     * never reads at another consistency, or under no scan limit, than the
-     * application set.
+     * The session's consistency override, its scan budget and its search
+     * wait, as far as the driver can know: the text of the last SET
+     * CONSISTENCY …, the last SET SCAN BUDGET … and the last SET SEARCH
+     * WAIT ON the server accepted (see sessionStatement), null when there
+     * was none or the last one cleared it (DEFAULT; for the search wait
+     * also OFF). Session state like the database, and restored like it:
+     * every dial sends them again, after the USE and before anything else
+     * — a re-dialled connection never reads at another consistency, under
+     * no scan limit, or answers a write before its rows are searchable,
+     * when the application set otherwise.
      */
     private ?string $consistencyNote = null;
 
     private ?string $scanBudgetNote = null;
+
+    private ?string $searchWaitNote = null;
 
     /**
      * The live connection was dialled WITHOUT one piece of the session's
@@ -426,7 +430,7 @@ class Connection
      * indistinguishable from a fresh one.
      *
      * $replaces names the piece of that state ('use', 'consistency',
-     * 'scan') the statement behind this dial is about to replace, when it
+     * 'scan', 'searchWait') the statement behind this dial is about to replace, when it
      * is one the driver reads as such. That piece is not put back first: a
      * database that was dropped, or a setting this member refuses, would
      * otherwise fail every dial, the one for the USE or the SET that leaves
@@ -548,15 +552,16 @@ class Connection
         $this->sendHello();
         // The session's state is per-connection, so every dial puts it
         // back: the database (the constructor's, or the one a later USE
-        // moved to), then the consistency override and the scan budget the
-        // application set with SET statements. A dial that cannot — the
-        // database is gone, a setting is refused — fails, and so does the
-        // statement behind it, rather than run in another database or
-        // under other settings.
+        // moved to), then the consistency override, the scan budget and the
+        // search wait the application set with SET statements. A dial that
+        // cannot — the database is gone, a setting is refused — fails, and
+        // so does the statement behind it, rather than run in another
+        // database or under other settings.
         $restore = [
             'use' => $this->database === null ? null : 'USE "' . str_replace('"', '""', $this->database) . '"',
             'consistency' => $this->consistencyNote,
             'scan' => $this->scanBudgetNote,
+            'searchWait' => $this->searchWaitNote,
         ];
         $left = false;
         $this->dialling = true;
@@ -642,6 +647,22 @@ class Connection
     public function setConsistency($consistency): void
     {
         $this->consistency = self::resolveConsistency($consistency);
+    }
+
+    /**
+     * Make this connection's INSERT, UPDATE and DELETE outside a
+     * transaction answer only once their rows are searchable through the
+     * full-text search indexes on the members holding them ($on), or as
+     * soon as they are applied again (!$on): sends `SET SEARCH WAIT ON` or
+     * `SET SEARCH WAIT DEFAULT` as a statement. It and a `SET SEARCH WAIT …`
+     * the application sends itself are one setting: noted once the server
+     * accepts it, sent again on a re-dialled connection, taken off by a
+     * pool before the next borrower. Throws the server's error when it is
+     * refused, and then nothing is noted.
+     */
+    public function setSearchWait(bool $on): void
+    {
+        $this->exec($on ? 'SET SEARCH WAIT ON' : 'SET SEARCH WAIT DEFAULT');
     }
 
     /** Current default consistency code (0/1/2). */
@@ -1596,8 +1617,9 @@ class Connection
      * The server accepted a statement sent as text, read as $read (see
      * sessionStatement): if it changed the session's state in a way the
      * driver can read, note it. A USE moved the session to another
-     * database; a SET CONSISTENCY or a SET SCAN BUDGET set the override or
-     * the limit, or cleared it with DEFAULT — state a re-dial has to put
+     * database; a SET CONSISTENCY, a SET SCAN BUDGET or a SET SEARCH WAIT
+     * set the override, the limit or the wait, or cleared it (DEFAULT; for
+     * the search wait also OFF) — state a re-dial has to put
      * back (see dial). A BEGIN opened a transaction, a COMMIT or a ROLLBACK
      * ended one — which decides whether there may be a re-dial at all (see
      * ensureLive). Only text statements come through here: the server
@@ -1618,6 +1640,9 @@ class Connection
                 break;
             case 'scan':
                 $this->scanBudgetNote = $value;
+                break;
+            case 'searchWait':
+                $this->searchWaitNote = $value;
                 break;
             case 'begin':
                 $this->transactionNoted = true;
@@ -1718,6 +1743,7 @@ class Connection
      * - ['consistency', <text>]: a statement whose first two words are SET
      *   CONSISTENCY;
      * - ['scan', <text>]: one whose first three are SET SCAN BUDGET;
+     * - ['searchWait', <text>]: one whose first three are SET SEARCH WAIT;
      * - ['begin', null]: a statement whose first word is BEGIN — BEGIN,
      *   BEGIN TRANSACTION, BEGIN ATOMIC …: it opens a transaction;
      * - ['commit', null], ['rollback', null]: exactly COMMIT [TRANSACTION]
@@ -1726,7 +1752,8 @@ class Connection
      * <text> is the statement as written, without its `--` comments and its
      * trailing ';' — what a new connection is sent to get the setting back
      * — and null when the word after those is DEFAULT, which clears the
-     * setting. The driver reads no further: which levels and limits exist
+     * setting; for SET SEARCH WAIT, null unless that word is ON (OFF turns
+     * it off as DEFAULT does: there is no server-wide default to keep). The driver reads no further: which levels and limits exist
      * is the server's to say, and only a statement it accepted is noted.
      * Keywords in any case, any whitespace, as the server reads them.
      *
@@ -1758,9 +1785,14 @@ class Connection
                 ? [strtolower($word), null]
                 : null;
         }
-        if (str_contains($text, ';')
-            || preg_match('/^SET\s+(CONSISTENCY|SCAN\s+BUDGET)(?:\s+(DEFAULT(?![A-Za-z0-9_]))?|$)/i', $text, $m) !== 1) {
-            return null; // more than one statement, or another SET
+        if (str_contains($text, ';')) {
+            return null; // more than one statement
+        }
+        if (preg_match('/^SET\s+SEARCH\s+WAIT(?:\s+(ON(?![A-Za-z0-9_]))?|$)/i', $text, $m) === 1) {
+            return ['searchWait', ($m[1] ?? '') !== '' ? $text : null];
+        }
+        if (preg_match('/^SET\s+(CONSISTENCY|SCAN\s+BUDGET)(?:\s+(DEFAULT(?![A-Za-z0-9_]))?|$)/i', $text, $m) !== 1) {
+            return null; // another SET
         }
         return [
             strcasecmp($m[1], 'CONSISTENCY') === 0 ? 'consistency' : 'scan',
@@ -1830,10 +1862,10 @@ class Connection
      * Put the session back into a pool's own state, for the next borrower:
      * no transaction open, in $home — the pool's database, or with null the
      * one every new connection starts in, `default` — with no consistency
-     * override and no scan budget. The driver's notes say what the last
-     * borrower changed, and only that is sent: ROLLBACK for a transaction
-     * left open, then USE, SET SCAN BUDGET DEFAULT, SET CONSISTENCY
-     * DEFAULT. A borrower that changed nothing costs no round trip.
+     * override, no scan budget and no search wait. The driver's notes say
+     * what the last borrower changed, and only that is sent: ROLLBACK for a
+     * transaction left open, then USE, SET SCAN BUDGET DEFAULT, SET SEARCH
+     * WAIT DEFAULT, SET CONSISTENCY DEFAULT. A borrower that changed nothing costs no round trip.
      *
      * The notes are the pool's again afterwards, so a later re-dial puts
      * the pool's state back and not that borrower's. False when the session
@@ -1867,6 +1899,9 @@ class Connection
             }
             if ($this->scanBudgetNote !== null) {
                 $this->exec('SET SCAN BUDGET DEFAULT');
+            }
+            if ($this->searchWaitNote !== null) {
+                $this->exec('SET SEARCH WAIT DEFAULT');
             }
             if ($this->consistencyNote !== null) {
                 $this->exec('SET CONSISTENCY DEFAULT');

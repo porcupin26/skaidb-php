@@ -44,14 +44,16 @@ $pool->close();
 - A pooled connection reaches each borrower in the pool's own session
   state: in the pool's database (the `database` argument; without it
   `default`, the database every new connection starts in), with no
-  consistency override, no scan budget and no transaction open. A borrower
-  that runs `USE`, `SET CONSISTENCY …`, `SET SCAN BUDGET …` or `BEGIN` has
+  consistency override, no scan budget, no search wait and no transaction
+  open. A borrower that runs `USE`, `SET CONSISTENCY …`, `SET SCAN BUDGET
+  …`, `SET SEARCH WAIT ON` (or `setSearchWait(true)`) or `BEGIN` has
   that state until it releases the connection, also across a re-dial. On
   release the pool puts back what the driver noted as changed, in this
   order and only where needed: `ROLLBACK` for a transaction left open, `USE
   "<the pool's database>"` (`USE default` without the argument), `SET SCAN
-  BUDGET DEFAULT`, `SET CONSISTENCY DEFAULT`. A borrower that changed
-  nothing costs no round trip. If one of these fails — a server before
+  BUDGET DEFAULT`, `SET SEARCH WAIT DEFAULT`, `SET CONSISTENCY DEFAULT`. A
+  borrower that changed nothing costs no round trip, nor one that turned
+  the search wait on and off again. If one of these fails — a server before
   0.349 answers `SET CONSISTENCY DEFAULT` with a parse error — the
   connection is closed and the next borrower gets a new one. The driver's
   notes go back to the pool's state with it, so a connection that re-dials

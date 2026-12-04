@@ -4,6 +4,27 @@ All notable changes to the skaidb PHP driver. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **`SET SEARCH WAIT ON` is a setting of the session, like `SET SCAN
+  BUDGET`** (server with `SET SEARCH WAIT`). With it on, a connection's
+  `INSERT`, `UPDATE` and `DELETE` outside a transaction answer only once
+  their rows are searchable through the full-text search indexes. The
+  driver notes the last one the server accepted (one statement, `--`
+  comments and a trailing `;` aside, through `exec()`, `query()`,
+  `execute()` or `stream()`) and sends it again on every new connection,
+  after the `SET CONSISTENCY` and the `SET SCAN BUDGET`; `SET SEARCH WAIT
+  OFF` and `SET SEARCH WAIT DEFAULT` clear the note, and one the server
+  refused is not noted. A pool takes it off a connection with `SET SEARCH
+  WAIT DEFAULT` before the next borrower, only when the borrower left it
+  on. It has no effect inside a transaction; turn it on only once every
+  member of the cluster runs a release that knows it, since a re-dialled
+  connection sends it again and an earlier member refuses it.
+- **`Connection::setSearchWait(bool $on)`**: sends `SET SEARCH WAIT ON` or
+  `SET SEARCH WAIT DEFAULT`; it and the statement are one setting.
+  `examples/basic.php` searches a row right after writing it.
+
 ## [1.5.2] - 2026-11-16
 
 ### Added

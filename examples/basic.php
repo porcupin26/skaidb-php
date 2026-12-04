@@ -3,7 +3,8 @@
 declare(strict_types=1);
 
 /**
- * Connect, create a table, insert with typed parameters, query, clean up.
+ * Connect, create a table, insert with typed parameters, query, search a
+ * write right after it with SET SEARCH WAIT, clean up.
  *
  *     php examples/basic.php [host] [port] [user] [password]
  *
@@ -46,6 +47,18 @@ try {
     echo 'updated rows: ' . $update->rowCount() . "\n";
 
     echo 'total people: ' . $db->query('SELECT count(*) AS n FROM people')->fetchColumn() . "\n";
+
+    // A full-text search sees a write a moment after it is applied. With
+    // SET SEARCH WAIT ON (setSearchWait) this connection's writes answer
+    // only once their rows are searchable, so the MATCH right after finds
+    // the row. (No effect inside a transaction.)
+    $db->exec('CREATE SEARCH INDEX people_fts ON people (name)');
+    $db->setSearchWait(true);
+    $insert->execute([4, 'Grace Hopper', 85, ['navy']]);
+    $found = $db->query("SELECT id, name FROM people WHERE MATCH(name, 'hopper')")->fetchAll();
+    echo 'found right after the write: ' . json_encode($found) . "\n";
+    $db->setSearchWait(false);
+    $db->exec('DROP SEARCH INDEX people_fts');
 
     $db->exec('DROP TABLE people');
     $db->close();

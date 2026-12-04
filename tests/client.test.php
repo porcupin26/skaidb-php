@@ -1600,6 +1600,17 @@ test('reconnect: a setting is noted however it was sent, and only when the serve
     assert_eq(['scan', null], $read('SET SCAN BUDGET DEFAULT;'));
     assert_eq(['scan', null], $read('set scan budget Default'));
     assert_eq(['scan', 'SET SCAN BUDGET DEFAULTS'], $read('SET SCAN BUDGET DEFAULTS'), 'not the word DEFAULT: kept as it is, for the server to judge');
+    // SET SEARCH WAIT: ON is the note; OFF and DEFAULT clear it (there is
+    // no server-wide default to fall back to), and so does anything else —
+    // the server refuses it, and a refused statement is not noted anyway.
+    assert_eq(['searchWait', 'SET SEARCH WAIT ON'], $read('SET SEARCH WAIT ON'));
+    assert_eq(['searchWait', "set search \t wait on"], $read("-- writes answer once searchable\n set search \t wait on ; -- here"));
+    assert_eq(['searchWait', null], $read('SET SEARCH WAIT OFF'));
+    assert_eq(['searchWait', null], $read('set search wait default;'));
+    assert_eq(['searchWait', null], $read('SET SEARCH WAIT ONE'), 'not the word ON');
+    foreach (['SET SEARCH WAIT ON; SELECT 1', 'SET SEARCH WAITON', 'SET SEARCHWAIT ON', 'SET SEARCH ON', '-- SET SEARCH WAIT ON'] as $sql) {
+        assert_eq(null, $read($sql), $sql);
+    }
     foreach ([
         'SET', 'SET CONSISTENCYALL', 'SET CONSISTENCY ALL; SELECT 1', 'SET CONSISTENCY ALL; SET SCAN BUDGET ROWS 1', 'SET SCAN ROWS 1',
         'SET SCAN BUDGETS ROWS 1', 'SET CONFIG a.b = 1', 'SETS CONSISTENCY ALL', '-- SET CONSISTENCY ALL', 'EXPLAIN SET CONSISTENCY ALL',
@@ -1607,6 +1618,96 @@ test('reconnect: a setting is noted however it was sent, and only when the serve
     ] as $sql) {
         assert_eq(null, $read($sql), $sql);
     }
+});
+
+test('reconnect: SET SEARCH WAIT ON is sent again after the consistency and the scan budget; OFF and DEFAULT clear it; setSearchWait() is the same setting', function () {
+    $write = 'INSERT INTO notes (id) VALUES (1)';
+    $srv = session_server();
+    $db = new Connection('127.0.0.1', $srv->port, 'ada', 'secret', 'QUORUM', 5.0, 'app');
+    // The statements after a loss: the new connection's, up to the write.
+    $afterLoss = function () use ($srv, $db, $write): array {
+        $srv->closeAll();
+        $from = count(session_seen($srv));
+        assert_eq(1, $db->exec($write));
+        return array_slice(session_seen($srv), $from);
+    };
+    $db->exec('SET SEARCH WAIT ON');
+    $db->exec('SET SCAN BUDGET ROWS 9');
+    $db->exec('SET CONSISTENCY ALL');
+    // PROTOCOL.md §6 rule 11: database, consistency, scan budget, search wait.
+    assert_eq(['connect', 'USE "app"', 'SET CONSISTENCY ALL', 'SET SCAN BUDGET ROWS 9', 'SET SEARCH WAIT ON', $write], $afterLoss());
+    $db->exec('SET CONSISTENCY DEFAULT');
+    $db->exec('SET SCAN BUDGET DEFAULT');
+    // Once per connection: the next statement costs nothing extra.
+    $from = count(session_seen($srv));
+    $db->exec($write);
+    assert_eq([$write], array_slice(session_seen($srv), $from));
+    // As written, comments and the semicolon aside.
+    $db->exec("-- writes answer once searchable\nset search  wait on ;");
+    assert_eq(['connect', 'USE "app"', 'set search  wait on', $write], $afterLoss());
+    // A refused one is not noted: the ON stays.
+    assert_throws(SkaidbException::class, fn () => $db->exec('SET SEARCH WAIT BOGUS'), '/^parse error/');
+    assert_eq(['connect', 'USE "app"', 'set search  wait on', $write], $afterLoss());
+    // OFF clears the note: a new connection's writes answer without waiting.
+    $db->exec('SET SEARCH WAIT OFF');
+    assert_eq(['connect', 'USE "app"', $write], $afterLoss());
+    // The helper, cleared by the statement.
+    $db->setSearchWait(true);
+    assert_eq(['connect', 'USE "app"', 'SET SEARCH WAIT ON', $write], $afterLoss());
+    $db->exec('SET SEARCH WAIT DEFAULT');
+    assert_eq(['connect', 'USE "app"', $write], $afterLoss());
+    // The statement, cleared by the helper — which sends DEFAULT.
+    $db->exec('SET SEARCH WAIT ON');
+    $from = count(session_seen($srv));
+    $db->setSearchWait(false);
+    assert_eq(['SET SEARCH WAIT DEFAULT'], array_slice(session_seen($srv), $from));
+    assert_eq(['connect', 'USE "app"', $write], $afterLoss());
+    // However it was sent.
+    foreach ([
+        'query()' => fn () => $db->query('SET SEARCH WAIT ON'),
+        'prepare()->execute()' => fn () => $db->prepare('SET SEARCH WAIT ON')->execute(),
+        'stream()' => fn () => iterator_to_array($db->stream('SET SEARCH WAIT ON')),
+    ] as $how => $set) {
+        $set();
+        assert_eq(['connect', 'USE "app"', 'SET SEARCH WAIT ON', $write], $afterLoss(), $how);
+        $db->setSearchWait(false);
+    }
+    assert_eq(0, $srv->strayBytes());
+    $db->close();
+    $srv->stop();
+});
+
+test('reconnect: a search wait a new member refuses fails the statement — and SET SEARCH WAIT DEFAULT is the way out', function () {
+    $write = 'INSERT INTO notes (id) VALUES (1)';
+    // A member of an earlier release joins: from the second connection on,
+    // SET SEARCH WAIT is refused.
+    $srv = (new FakeServer(['handle' => function (array $req) {
+        if ($req['op'] !== 1) {
+            return null;
+        }
+        if (str_starts_with($req['sql'], 'SET SEARCH WAIT ON') && $req['conn'] > 1) {
+            return F::error('parse error: unexpected token "SEARCH"');
+        }
+        return str_starts_with($req['sql'], 'INSERT') ? F::mutation(1) : F::ddl();
+    }]))->start();
+    $db = new Connection('127.0.0.1', $srv->port, 'ada', 'secret');
+    $db->exec('SET SCAN BUDGET ROWS 5');
+    $db->setSearchWait(true);
+    $srv->closeAll();
+    // The write is not sent without the wait it was given.
+    assert_throws(SkaidbException::class, fn () => $db->exec($write), '/^parse error: unexpected token "SEARCH"$/');
+    assert_true(!$db->isUsable());
+    assert_eq(['connect', 'SET SCAN BUDGET ROWS 5', 'SET SEARCH WAIT ON'], array_slice(session_seen($srv), 3));
+    // Turning it off is not held hostage by the setting it clears: the
+    // re-dial puts the rest back, then the DEFAULT is sent, and taken.
+    $db->setSearchWait(false);
+    assert_eq(['connect', 'SET SCAN BUDGET ROWS 5', 'SET SEARCH WAIT DEFAULT'], array_slice(session_seen($srv), 6));
+    assert_eq(1, $db->exec($write));
+    $srv->closeAll();
+    assert_eq(1, $db->exec($write));
+    assert_eq([$write, 'connect', 'SET SCAN BUDGET ROWS 5', $write], array_slice(session_seen($srv), 9));
+    $db->close();
+    $srv->stop();
 });
 
 test('reconnect: a setting that cannot be applied again fails the statement — it never runs without it', function () {
@@ -2068,6 +2169,66 @@ test('pool: every borrower gets the pool\'s own session state — what the one b
         $pool->close();
         $srv->stop();
     }
+});
+
+test('pool: a borrower\'s search wait is taken off with one SET SEARCH WAIT DEFAULT, only when it was left on', function () {
+    $count = 'SELECT count(*) FROM notes';
+    $srv = pool_state_server();
+    $pool = new Pool(['127.0.0.1', $srv->port, 'ada', 'secret', 'database' => 'app'], 1);
+    $seen = fn () => array_slice(session_seen($srv), 2);
+    $borrow = fn (callable $fn) => $pool->withConnection($fn);
+    // Everything changed: put back in the order of PROTOCOL.md §6 rule 13.
+    $borrow(function (Connection $c) {
+        $c->exec('BEGIN');
+        $c->exec('USE other');
+        $c->exec('SET SCAN BUDGET ROWS 1');
+        $c->setSearchWait(true);
+        $c->exec('SET CONSISTENCY ALL');
+    });
+    assert_eq(3, $pool->withConnection(fn (Connection $c) => $c->query($count)->fetchColumn()));
+    assert_eq([
+        'BEGIN', 'USE other', 'SET SCAN BUDGET ROWS 1', 'SET SEARCH WAIT ON', 'SET CONSISTENCY ALL',
+        'ROLLBACK', 'USE "app"', 'SET SCAN BUDGET DEFAULT', 'SET SEARCH WAIT DEFAULT', 'SET CONSISTENCY DEFAULT',
+        $count,
+    ], $seen());
+    // Only the search wait: one round trip. Turned on and off again: none.
+    $from = count($seen());
+    $borrow(fn (Connection $c) => $c->exec('set search wait on'));
+    $borrow(function (Connection $c) {
+        $c->exec('SET SEARCH WAIT ON');
+        $c->exec('SET SEARCH WAIT OFF');
+    });
+    $borrow(function (Connection $c) {
+        $c->setSearchWait(true);
+        $c->setSearchWait(false);
+    });
+    assert_eq([
+        'set search wait on', 'SET SEARCH WAIT DEFAULT',
+        'SET SEARCH WAIT ON', 'SET SEARCH WAIT OFF',
+        'SET SEARCH WAIT ON', 'SET SEARCH WAIT DEFAULT',
+    ], array_slice($seen(), $from));
+    // The note went with the state: a re-dial for the next borrower does
+    // not turn the last borrower's wait on again.
+    $borrow(fn (Connection $c) => $c->setSearchWait(true));
+    $srv->closeAll();
+    $from = count(session_seen($srv));
+    assert_eq(3, $pool->withConnection(fn (Connection $c) => $c->query($count)->fetchColumn()));
+    assert_eq(['connect', 'USE "app"', $count], array_slice(session_seen($srv), $from));
+    $pool->close();
+    $srv->stop();
+
+    // A server that refuses SET SEARCH WAIT DEFAULT: the connection is
+    // closed instead of pooled with the wait on.
+    $srv = pool_state_server(['SET SEARCH WAIT DEFAULT' => true]);
+    $pool = new Pool(['127.0.0.1', $srv->port, 'ada', 'secret', 'database' => 'app'], 1);
+    $pool->withConnection(fn (Connection $c) => $c->setSearchWait(true));
+    assert_eq(0, $pool->members()[0]['idle']);
+    $last = session_seen($srv);
+    assert_eq('SET SEARCH WAIT DEFAULT', end($last));
+    assert_eq(3, $pool->withConnection(fn (Connection $c) => $c->query($count)->fetchColumn()));
+    assert_eq(['connect', 'USE "app"', $count], array_slice(session_seen($srv), count($last)));
+    $pool->close();
+    $srv->stop();
 });
 
 test('pool: a connection that cannot be put back is closed, and the next borrower gets a new one', function () {

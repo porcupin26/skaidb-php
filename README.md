@@ -164,6 +164,40 @@ request says, until `SET CONSISTENCY DEFAULT` (server ≥ 0.349) clears it.
 The driver keeps such an override across a reconnect; see Errors and
 reconnect.
 
+### Search wait — `$db->setSearchWait(bool $on)`
+
+A write is searchable through a full-text search index a moment after it
+is applied, not at once. A writer that must find its rows with `MATCH()`
+as soon as the statement returns turns on `SET SEARCH WAIT` for its
+connection: every `INSERT`, `UPDATE` and `DELETE` outside a transaction
+then answers only once its rows are searchable (the search indexes
+committed on the members holding them), up to the statement timeout.
+
+```php
+$db->setSearchWait(true);                    // SET SEARCH WAIT ON
+$db->prepare('INSERT INTO articles (id, body) VALUES (?, ?)')->execute([7, 'quick brown fox']);
+$hits = $db->query("SELECT id FROM articles WHERE MATCH(body, 'fox')")->fetchAll();   // finds 7
+$db->setSearchWait(false);                   // SET SEARCH WAIT DEFAULT
+```
+
+`setSearchWait($on)` sends `SET SEARCH WAIT ON` or `SET SEARCH WAIT
+DEFAULT`; it and the statement sent through `exec()`, `query()`,
+`execute()` or `stream()` are one setting (`SET SEARCH WAIT OFF` turns it
+off as `DEFAULT` does). The driver gives it to a re-dialled connection
+after the `SET CONSISTENCY` and the `SET SCAN BUDGET`, and a pool takes it
+off with `SET SEARCH WAIT DEFAULT` before the next borrower. A write whose
+wait fell short throws `cluster error: search wait not met: the write is
+applied, but …` — the write stands, so only an idempotent statement is
+safe to run again. A write to a table with no search index does not wait.
+Each waiting write costs an index commit on the members holding its rows,
+so turn it on only where a read must see the write.
+
+It has no effect inside a transaction: neither the transaction's writes
+nor its `COMMIT` wait. Turn it on only once every member of the cluster
+runs a skaidb release that knows `SET SEARCH WAIT`: it is sent again on a
+re-dialled connection, and a member of an earlier release refuses it —
+and with it every statement after it on that connection.
+
 ## Statements and parameters
 
 ```php
@@ -351,12 +385,13 @@ pays off in a worker or a long-running CLI job.
 
 **Every borrower gets the pool's own session state**: the pool's database
 (its `database` argument; without one, the database every new connection
-starts in, `default`), no consistency override, no scan budget, no
-transaction open. What a borrower changes on its connection — `USE other`,
-`SET CONSISTENCY ALL`, `SET SCAN BUDGET ROWS 1`, a `BEGIN` it never ended —
-is its own until it releases the connection, also across a reconnect, and
-is put back on release: `ROLLBACK`, `USE <the pool's database>`, `SET SCAN
-BUDGET DEFAULT`, `SET CONSISTENCY DEFAULT`, only the ones that are needed,
+starts in, `default`), no consistency override, no scan budget, no search
+wait, no transaction open. What a borrower changes on its connection — `USE
+other`, `SET CONSISTENCY ALL`, `SET SCAN BUDGET ROWS 1`, `SET SEARCH WAIT
+ON`, a `BEGIN` it never ended — is its own until it releases the
+connection, also across a reconnect, and is put back on release:
+`ROLLBACK`, `USE <the pool's database>`, `SET SCAN BUDGET DEFAULT`, `SET
+SEARCH WAIT DEFAULT`, `SET CONSISTENCY DEFAULT`, only the ones that are needed,
 so a borrower that changed nothing costs no round trip. If one of them is
 refused (a server before 0.349 has no `SET CONSISTENCY DEFAULT`) the
 connection is closed instead of kept. Name the database in the pool's
@@ -460,13 +495,15 @@ try {
   the database cannot be entered on the new connection, the statement
   throws that error instead of running in another database.
 - **So do the session's settings.** A consistency override (`SET
-  CONSISTENCY ALL`) and a scan budget (`SET SCAN BUDGET ROWS 1000`) live on
-  the server's side of the connection, like the database. The driver keeps
-  the text of the last `SET CONSISTENCY …` and the last `SET SCAN BUDGET …`
-  the server accepted — one statement, comments and a trailing `;` aside,
-  however it was sent — and sends them again on a new connection, after the
-  `USE` and before the statement: the consistency first, then the budget. A
-  setting cleared with `… DEFAULT` is not sent. If one is refused there,
+  CONSISTENCY ALL`), a scan budget (`SET SCAN BUDGET ROWS 1000`) and a
+  search wait (`SET SEARCH WAIT ON`, or `setSearchWait(true)`) live on the
+  server's side of the connection, like the database. The driver keeps the
+  text of the last `SET CONSISTENCY …`, the last `SET SCAN BUDGET …` and
+  the last `SET SEARCH WAIT ON` the server accepted — one statement,
+  comments and a trailing `;` aside, however it was sent — and sends them
+  again on a new connection, after the `USE` and before the statement: the
+  consistency first, then the budget, then the search wait. A setting
+  cleared with `… DEFAULT` (or `SET SEARCH WAIT OFF`) is not sent. If one is refused there,
   the statement throws that error and is not sent: it never runs under
   other settings than the ones you set.
 - **A `USE` always gets you out.** If the session database was dropped and
@@ -474,8 +511,8 @@ try {
   (`database "app" does not exist`) — except a `USE` itself: the new
   connection is not taken into the old database first, so `$db->exec('USE
   other')` succeeds and the session carries on in `other`. A `SET
-  CONSISTENCY …` or `SET SCAN BUDGET …` replaces a setting the new
-  connection refuses the same way. Should that statement be refused in
+  CONSISTENCY …`, `SET SCAN BUDGET …` or `SET SEARCH WAIT …` replaces a
+  setting the new connection refuses the same way. Should that statement be refused in
   turn, the connection is dropped again rather than used half restored.
 - **Protocol desync** (an unexpected frame): the driver drops the connection
   rather than hand the next caller a misaligned reply; the next statement
