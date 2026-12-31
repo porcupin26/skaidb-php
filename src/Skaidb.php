@@ -44,6 +44,50 @@ use Exception;
  */
 class SkaidbException extends Exception
 {
+    /** Classifies a server reply. A code alone never authorizes replaying a write. */
+    public function serverCode(): ?string
+    {
+        $msg = $this->getMessage();
+        if (str_starts_with($msg, 'batch row ') && str_ends_with($msg, ' rows applied before it)')) {
+            if (!str_ends_with($msg, ' (0 rows applied before it)')) {
+                return 'partial_write';
+            }
+            $msg = substr($msg, strpos($msg, ': ') + 2);
+        }
+        if (str_contains($msg, '; rows of this statement that were written before that and stay: ') ||
+            str_contains($msg, 'statement had already written part of its rows')) {
+            return 'partial_write';
+        }
+        if (str_starts_with($msg, 'cluster error: ')) {
+            $msg = substr($msg, strlen('cluster error: '));
+        }
+        return match (true) {
+            str_starts_with($msg, 'CAS outcome unknown:'),
+            str_starts_with($msg, 'COMMIT outcome unknown:'),
+            str_starts_with($msg, 'write outcome unknown:'),
+            str_starts_with($msg, 'write quorum not met: 0/') => 'outcome_unknown',
+            str_starts_with($msg, 'CAS partial outcome:') => 'partial_write',
+            str_starts_with($msg, 'write quorum not met:') => 'under_replicated',
+            str_starts_with($msg, 'CAS applied;'),
+            str_starts_with($msg, 'search wait not met: the write is applied') => 'applied',
+            str_contains($msg, 'not applied; safe to retry'),
+            str_starts_with($msg, 'COMMIT ') && str_contains($msg, 'nothing was applied') => 'not_applied',
+            str_starts_with($msg, 'read quorum not met:'),
+            str_starts_with($msg, 'search incomplete:'),
+            str_starts_with($msg, 'the members do not have the same rows for this search yet') => 'read_quorum',
+            str_starts_with($msg, 'the search index is behind') => 'search_index_behind',
+            str_starts_with($msg, 'resource limit: scan budget exceeded'),
+            str_starts_with($msg, 'scan budget exceeded') => 'scan_budget',
+            str_starts_with($msg, 'unique violation:') => 'duplicate_key',
+            str_starts_with($msg, 'check violation:') => 'check_violation',
+            str_starts_with($msg, "unsupported: search index '") &&
+                str_ends_with($msg, "' is not served yet: this member is confirming at start-up whether it is resyncing — retry shortly"),
+            str_starts_with($msg, 'resyncing:'),
+            str_starts_with($msg, 'not ready:') => 'not_ready',
+            str_starts_with($msg, 'transaction conflict:') => 'transaction_conflict',
+            default => null,
+        };
+    }
 }
 
 /**
@@ -99,7 +143,7 @@ class TransactionConflictException extends SkaidbException
  */
 final class Skaidb
 {
-    public const VERSION = '1.6.0';
+    public const VERSION = '1.7.0';
 
     /** The client_name the driver reports in the server's `drivers` table. */
     public const CLIENT_NAME = 'php';
